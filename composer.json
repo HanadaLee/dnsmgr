@@ -88,7 +88,8 @@
         "test": "@test:ci",
         "test:ci": [
             "@test:syntax",
-            "@php vendor/bin/phpunit --configuration phpunit.xml"
+            "@php vendor/bin/phpunit --configuration phpunit.xml",
+            "@php tests/acme-finalization.php"
         ],
         "test:architecture": "@php vendor/bin/phpunit --configuration phpunit.xml --testsuite architecture",
         "test:integration": "@php vendor/bin/phpunit --configuration phpunit.xml --testsuite integration",
