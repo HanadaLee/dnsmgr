@@ -46,6 +46,42 @@ final class DatabaseSchemaTest extends TestCase
         }
     }
 
+    public function testCertificateLockCannotBeStolenByAStaleWorker(): void
+    {
+        $aid = Db::name('cert_account')->insertGetId(['name'=>'test','type'=>'letsencrypt','config'=>'{}']);
+        $oid = Db::name('cert_order')->insertGetId(['aid'=>$aid,'status'=>0]);
+        Db::name('cert_domain')->insert(['oid'=>$oid,'domain'=>'example.test','sort'=>1]);
+        $worker = new \app\service\CertOrderService($oid);
+        $db = Db::connect();
+        $other = new PDO('mysql:host='.$db->getConfig('hostname').';port='.$db->getConfig('hostport').';dbname='.$db->getConfig('database'), $db->getConfig('username'), $db->getConfig('password'));
+        $name=hash('sha256',$db->getConfig('database').':'.$db->getConfig('prefix').':order:'.$oid);
+        $q=$other->prepare('SELECT GET_LOCK(?,0)'); $q->execute([$name]); self::assertSame(1,(int)$q->fetchColumn()); $q->closeCursor();
+        try {
+            try { $worker->reset(); self::fail('Second session entered a held order lock'); }
+            catch (\RuntimeException $e) { self::assertSame(102,$e->getCode()); }
+        } finally { $other->prepare('SELECT RELEASE_LOCK(?)')->execute([$name]); }
+        Db::name('cert_order')->where('id',$oid)->update(['islock'=>1,'locktime'=>date('Y-m-d H:i:s')]);
+        try { $worker->reset(); self::fail('Stale worker cleared an active legacy lock'); }
+        catch (\Exception $e) { self::assertSame(102,$e->getCode()); }
+        self::assertEquals(1,Db::name('cert_order')->where('id',$oid)->value('islock'));
+        Db::name('cert_order')->where('id',$oid)->update(['locktime'=>'2000-01-01 00:00:00']);
+        $worker->reset(); self::assertEquals(0,Db::name('cert_order')->where('id',$oid)->value('islock'));
+    }
+
+    public function testAriCachePrecedesFallbackAndTurningItOffIgnoresCache(): void
+    {
+        $now=time(); $row=['id'=>47,'aid'=>987654,'type'=>'letsencrypt','fullchain'=>'fixture','expiretime'=>date('Y-m-d H:i:s',$now+3*86400)];
+        $key='cert_ari_'.hash('sha256','47:987654:fixture'); $budget=1;
+        \think\facade\Cache::set($key,['at'=>$now+3600,'refresh'=>$now+86400,'id'=>'fixture-id']);
+        try {
+            self::assertSame([false,'fixture-id'],\app\service\CertificateRenewalSchedule::decide($row,true,7,$now,$budget));
+            self::assertSame([true,null],\app\service\CertificateRenewalSchedule::decide($row,false,7,$now,$budget));
+            self::assertSame([true,'fixture-id'],\app\service\CertificateRenewalSchedule::decide($row,true,0,$now+3601,$budget));
+        } finally { \think\facade\Cache::delete($key); }
+        try { self::assertSame([true,null],\app\service\CertificateRenewalSchedule::decide($row,true,7,$now,$budget)); }
+        finally { \think\facade\Cache::delete($key); }
+    }
+
     public function testInstallSchemaCreatesEveryFeatureTable(): void
     {
         $expected = [

@@ -445,13 +445,13 @@ function normalize_http_headers($headers)
  * @return array 包含 HTTP 状态码、重定向 URL、响应头和响应体的数组
  * @throws Exception
  */
-function http_request($url, $data = null, $referer = null, $cookie = null, $headers = null, $proxy = false, $method = null, $timeout = 10): array
+function http_request($url, $data = null, $referer = null, $cookie = null, $headers = null, $proxy = false, $method = null, $timeout = 10, $verify = false): array
 {
     $options = [
         'timeout' => $timeout,
         'connect_timeout' => $timeout,
         'allow_redirects' => false,
-        'verify' => false,
+        'verify' => $verify,
         'headers' => [
             'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36',
         ],

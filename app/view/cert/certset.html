@@ -9,6 +9,11 @@
 <div class="panel-body">
   <form onsubmit="return saveSetting(this)" method="post" class="form-horizontal" role="form">
 	<div class="form-group">
+	  <label class="col-sm-3 control-label" for="cert_use_ari">使用 ARI 续期窗口</label>
+	  <div class="col-sm-9"><select id="cert_use_ari" class="form-control" name="cert_use_ari" default="{:config_get('cert_use_ari', '0')}"><option value="0">关闭</option><option value="1">开启</option></select>
+	  <span class="help-block">开启时优先使用 CA 建议的续期窗口；无有效窗口时按下方天数续期。</span></div>
+	</div>
+	<div class="form-group">
 	  <label class="col-sm-3 control-label">到期前续签天数</label>
 	  <div class="col-sm-9"><input type="text" name="cert_renewdays" value="{:config_get('cert_renewdays', '7')}" class="form-control" placeholder="证书到期前多少天自动续签"/></div>
 	</div>

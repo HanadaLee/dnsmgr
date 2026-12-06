@@ -59,7 +59,7 @@ class letsencrypt implements CertInterface, ResumableOrderKey
         }
         if (empty($domain_config)) throw new Exception('域名列表不能为空');
 
-        $order = $this->ac->createOrder($domain_config);
+        $order = $this->createAcmeOrder($domain_config, $order);
 
         $dnsList = [];
         if (!empty($order['challenges'])) {

@@ -28,6 +28,11 @@ class CertOrderService
     // 订单状态：0:待提交 1:待验证 2:正在验证 3:已签发 4:已吊销 -1:购买证书失败 -2:创建订单失败 -3:添加DNS失败 -4:验证DNS失败 -5:验证订单失败 -6:订单验证未通过 -7:签发证书失败
     public function __construct($oid)
     {
+        $this->loadOrder($oid);
+    }
+
+    private function loadOrder($oid)
+    {
         $order = Db::name('cert_order')->where('id', $oid)->find();
         if (!$order) throw new Exception('该证书订单不存在', 102);
         $this->order = $order;
@@ -49,7 +54,25 @@ class CertOrderService
     }
 
     //执行证书申请
-    public function process($isManual = false)
+    public function process($isManual = false, $reset = false, $renewExpiry = null, $replacement = null)
+    {
+        return $this->withOrderLock(function () use ($isManual, $reset, $renewExpiry, $replacement) {
+            if ($renewExpiry !== null && ($this->order['status'] != 3 || !$this->order['isauto'] || $this->order['expiretime'] !== $renewExpiry)) {
+                throw new Exception('Renewal selection changed', 102);
+            }
+            if ($reset || $renewExpiry !== null) {
+                $this->resetLocked();
+                if ($replacement !== null) $this->info['_dnsmgr_ari_replaces'] = $replacement;
+            }
+            if (empty($this->order['processid'])) {
+                $this->order['processid'] = getSid();
+                Db::name('cert_order')->where('id', $this->order['id'])->update(['processid' => $this->order['processid']]);
+            }
+            return $this->processLocked($isManual);
+        });
+    }
+
+    private function processLocked($isManual)
     {
         if ($this->order['status'] >= 3) return 3;
         if ($this->order['retry2'] >= 3 && !$isManual) {
@@ -96,11 +119,9 @@ class CertOrderService
             }
         }
 
-        $this->lockOrder();
         try {
             return $this->processOrder($isManual);
         } finally {
-            $this->unlockOrder();
             if (($this->order['status'] == -2 || $this->order['status'] == -5 || $this->order['status'] == -6 || $this->order['status'] == -7) && $this->order['retry'] >= 3) {
                 Db::name('cert_order')->where('id', $this->order['id'])->data(['retrytime' => date('Y-m-d H:i:s', time() + 3600)])->update();
             }
@@ -163,27 +184,21 @@ class CertOrderService
         return 3;
     }
 
-    private function lockOrder()
+    private function withOrderLock(callable $work)
     {
-        Db::startTrans();
-        try {
-            $isLock = Db::name('cert_order')->where('id', $this->order['id'])->lock(true)->value('islock');
-            if ($isLock == 1 && time() - strtotime($this->order['locktime']) < 3600) {
+        $id = $this->order['id'];
+        return CertificateMutex::run('order:' . $id, function () use ($id, $work) {
+            // Refresh the whole snapshot after acquiring ownership, not just islock.
+            $this->loadOrder($id);
+            $this->cnameDomainList = $this->domainsAliasList = [];
+            if ($this->order['islock'] && strtotime($this->order['locktime'] ?? '') > time() - 3600) {
                 throw new Exception('订单正在处理中，请稍后再试', 102);
             }
-            $update = ['islock' => 1, 'locktime' => date('Y-m-d H:i:s')];
-            if (empty($this->order['processid'])) $this->order['processid'] = $update['processid'] = getSid();
-            Db::name('cert_order')->where('id', $this->order['id'])->update($update);
-            Db::commit();
-        } catch (Exception $e) {
-            Db::rollback();
-            throw $e;
-        }
-    }
-
-    private function unlockOrder()
-    {
-        Db::name('cert_order')->where('id', $this->order['id'])->update(['islock' => 0]);
+            $stamp = date('Y-m-d H:i:s');
+            Db::name('cert_order')->where('id', $id)->update(['islock' => 1, 'locktime' => $stamp]);
+            try { return $work(); }
+            finally { Db::name('cert_order')->where('id', $id)->where('locktime', $stamp)->update(['islock' => 0]); }
+        });
     }
 
     private function saveResult($status, $error = null, $retrytime = null, array $fields = [])
@@ -223,7 +238,15 @@ class CertOrderService
     //重置订单
     public function reset()
     {
-        Db::name('cert_order')->where('id', $this->order['id'])->data(['status' => 0, 'retry' => 0, 'retry2' => 0, 'retrytime' => null, 'processid' => null, 'updatetime' => date('Y-m-d H:i:s'), 'issend' => 0, 'islock' => 0])->update();
+        $this->withOrderLock(function () { $this->resetLocked(); });
+    }
+
+    private function resetLocked()
+    {
+        $this->cancel();
+        $this->delDns();
+        $this->info = null;
+        Db::name('cert_order')->where('id', $this->order['id'])->data(['status' => 0, 'retry' => 0, 'retry2' => 0, 'retrytime' => null, 'processid' => null, 'info' => null, 'updatetime' => date('Y-m-d H:i:s'), 'issend' => 0])->update();
         $file_name = app()->getRuntimePath().'log/'.$this->order['processid'].'.log';
         if (file_exists($file_name)) unlink($file_name);
         $this->order['status'] = 0;
@@ -260,7 +283,7 @@ class CertOrderService
             try {
                 $this->dnsList = $this->client->createOrder($this->domainList, $this->info, $this->order['keytype'], $this->order['keysize']);
             } catch (Exception $e) {
-                if (strpos($e->getMessage(), 'KeyID header contained an invalid account URL') !== false) {
+                if (($e instanceof \app\lib\acme\ACME_Exception && $e->getType() === 'urn:ietf:params:acme:error:accountDoesNotExist') || strpos($e->getMessage(), 'KeyID header contained an invalid account URL') !== false) {
                     $ext = $this->client->register();
                     Db::name('cert_account')->where('id', $this->aid)->update(['ext' => json_encode($ext)]);
                     $this->dnsList = $this->client->createOrder($this->domainList, $this->info, $this->order['keytype'], $this->order['keysize']);
@@ -384,6 +407,11 @@ class CertOrderService
     //吊销证书
     public function revoke()
     {
+        return $this->withOrderLock(function () { return $this->revokeLocked(); });
+    }
+
+    private function revokeLocked()
+    {
         $this->client->setLogger(function ($txt) {
             $this->saveLog($txt);
         });
@@ -418,7 +446,10 @@ class CertOrderService
         try {
             CertDnsUtils::addDns($this->dnsList, function ($txt) {
                 $this->saveLog($txt);
-            }, !empty($this->cnameDomainList));
+            }, !empty($this->cnameDomainList), function ($zone, $index, $receipt) {
+                $this->dnsList[$zone][$index]['owned'] = $receipt;
+                Db::name('cert_order')->where('id', $this->order['id'])->update(['dns' => json_encode($this->dnsList, JSON_THROW_ON_ERROR)]);
+            });
         } catch (Exception $e) {
             $this->saveResult(-3, $e->getMessage());
             throw $e;
@@ -434,7 +465,10 @@ class CertOrderService
         try {
             CertDnsUtils::delDns($this->dnsList, function ($txt) {
                 $this->saveLog($txt);
-            }, true);
+            }, true, function ($zone, $index) {
+                $this->dnsList[$zone][$index]['owned'] = false;
+                Db::name('cert_order')->where('id', $this->order['id'])->update(['dns' => json_encode($this->dnsList, JSON_THROW_ON_ERROR)]);
+            });
         } catch (Exception $e) {
             $this->saveLog('[Error] ' . $e->getMessage());
         }
