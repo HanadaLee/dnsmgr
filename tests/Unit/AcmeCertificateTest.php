@@ -32,6 +32,24 @@ final class AcmeCertificateTest extends TestCase
         $client->loadAccountKey($ec);
     }
 
+    public function testOrderKeyDefaultsAndRsa4096ReachTheCsr(): void
+    {
+        $client = $this->client();
+        foreach ([3072 => $client->generateRSAKey(), 4096 => $client->generateRSAKey(4096), 384 => $client->generateECKey()] as $bits => $key) {
+            $csr = $client->generateCSR($key, ['example.test']);
+            self::assertSame($bits, openssl_pkey_get_details(openssl_csr_get_public_key($csr))['bits']);
+        }
+        foreach (CertHelper::$cert_config as $type => $_) {
+            if (!in_array($type, ['letsencrypt', 'zerossl', 'google', 'litessl', 'customacme', 'tencent', 'aliyun', 'ucloud'], true)) continue;
+            foreach (CertHelper::getOrderKeySizes($type) as $algorithm => $sizes) {
+                $preferred = $algorithm === 'RSA' ? 3072 : 384;
+                self::assertSame(in_array($preferred, $sizes, true) ? $preferred : max($sizes), $sizes[0]);
+            }
+        }
+        self::assertContains(4096, CertHelper::getOrderKeySizes('aliyun')['RSA']);
+        self::assertSame(['RSA' => [2048], 'ECC' => [256]], CertHelper::getOrderKeySizes('tencent'));
+    }
+
     public function testCsrAndAlpnCertificateContainRequestedDomains(): void
     {
         $client = $this->client();
