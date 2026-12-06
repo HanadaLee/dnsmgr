@@ -260,11 +260,10 @@ class Cert extends BaseController
         } else {
             $select->order('A.id', 'desc');
         }
-        $rows = $select->fieldRaw('A.*,B.type,B.remark aremark')->limit($offset, $limit)->select();
+        $rows = $select->fieldRaw('A.id,A.aid,A.keytype,A.keysize,A.addtime,A.updatetime,A.processid,A.issuetime,A.expiretime,A.issuer,A.status,A.error,A.isauto,A.retry,A.retry2,A.retrytime,A.islock,A.locktime,A.issend,B.type,B.remark aremark')->limit($offset, $limit)->select();
 
         $list = [];
         foreach ($rows as $row) {
-            unset($row['info']);
             if (!empty($row['type']) && isset(CertHelper::$cert_config[$row['type']])) {
                 $row['typename'] = CertHelper::$cert_config[$row['type']]['name'];
                 $row['icon'] = CertHelper::$cert_config[$row['type']]['icon'];
@@ -418,32 +417,24 @@ class Cert extends BaseController
             }
             if (empty($order['keytype']) || empty($order['keysize'])) return json(['code' => -1, 'msg' => '必填参数不能为空']);
 
-            Db::startTrans();
-            Db::name('cert_order')->where('id', $id)->update($order);
-            Db::name('cert_domain')->where('oid', $id)->delete();
-            $domainList = [];
-            $i = 1;
-            foreach ($domains as $domain) {
-                $domainList[] = [
-                    'oid' => $id,
-                    'domain' => convertDomainToAscii($domain),
-                    'sort' => $i++,
-                ];
-            }
-            Db::name('cert_domain')->insertAll($domainList);
-            Db::commit();
-            return json(['code' => 0, 'msg' => '修改证书订单成功！']);
+            try {
+                \app\service\CertificateMutex::run('order:' . $id, function () use ($id, $order, $domains) {
+                    Db::transaction(function () use ($id, $order, $domains) {
+                        Db::name('cert_order')->where('id', $id)->update($order);
+                        Db::name('cert_domain')->where('oid', $id)->delete();
+                        $rows = [];
+                        foreach ($domains as $domain) $rows[] = ['oid' => $id, 'domain' => convertDomainToAscii($domain), 'sort' => count($rows) + 1];
+                        Db::name('cert_domain')->insertAll($rows);
+                    });
+                });
+                return json(['code' => 0, 'msg' => '修改证书订单成功！']);
+            } catch (Exception $e) { return json(['code' => -1, 'msg' => $e->getMessage()]); }
         } elseif ($action == 'del') {
             $id = input('post.id/d');
-            $dcount = DB::name('cert_deploy')->where('oid', $id)->count();
-            if ($dcount > 0) return json(['code' => -1, 'msg' => '该证书关联了自动部署任务，无法删除']);
             try {
-                (new CertOrderService($id))->cancel();
-            } catch (Exception $e) {
-            }
-            Db::name('cert_order')->where('id', $id)->delete();
-            Db::name('cert_domain')->where('oid', $id)->delete();
-            return json(['code' => 0]);
+                $this->deleteOrder($id);
+                return json(['code' => 0]);
+            } catch (Exception $e) { return json(['code' => -1, 'msg' => $e->getMessage()]); }
         } elseif ($action == 'setauto') {
             $id = input('post.id/d');
             $isauto = input('post.isauto/d');
@@ -453,7 +444,6 @@ class Cert extends BaseController
             $id = input('post.id/d');
             try {
                 $service = new CertOrderService($id);
-                $service->cancel();
                 $service->reset();
                 return json(['code' => 0]);
             } catch (Exception $e) {
@@ -478,19 +468,10 @@ class Cert extends BaseController
             $success = 0;
             foreach ($ids as $id) {
                 if (input('post.act') == 'delete') {
-                    $dcount = DB::name('cert_deploy')->where('oid', $id)->count();
-                    if ($dcount > 0) continue;
-                    try {
-                        (new CertOrderService($id))->cancel();
-                    } catch (Exception $e) {
-                    }
-                    Db::name('cert_order')->where('id', $id)->delete();
-                    Db::name('cert_domain')->where('oid', $id)->delete();
-                    $success++;
+                    try { $this->deleteOrder($id); $success++; } catch (Exception $e) { continue; }
                 } elseif (input('post.act') == 'reset') {
                     try {
                         $service = new CertOrderService($id);
-                        $service->cancel();
                         $service->reset();
                         $success++;
                     } catch (Exception $e) {
@@ -504,6 +485,22 @@ class Cert extends BaseController
             return json(['code' => 0, 'msg' => '成功操作' . $success . '个证书订单']);
         }
         return json(['code' => -3]);
+    }
+
+    private function deleteOrder($id)
+    {
+        \app\service\CertificateMutex::run('order:' . (int)$id, function () use ($id) {
+            if (Db::name('cert_deploy')->where('oid', $id)->count()) throw new Exception('该证书关联了自动部署任务，无法删除');
+            if (Db::name('cert_order')->where('id', $id)->value('aid')) {
+                $service = new CertOrderService($id);
+                $service->cancel();
+                $service->delDns();
+            }
+            Db::transaction(function () use ($id) {
+                Db::name('cert_domain')->where('oid', $id)->delete();
+                Db::name('cert_order')->where('id', $id)->delete();
+            });
+        });
     }
 
     private function check_order($order, $domains)
@@ -607,10 +604,7 @@ class Cert extends BaseController
         $reset = input('post.reset/d', 0);
         try {
             $service = new CertOrderService($id);
-            if ($reset == 1) {
-                $service->reset();
-            }
-            $retcode = $service->process(true);
+            $retcode = $service->process(true, $reset == 1);
             if ($retcode == 3) {
                 return json(['code' => 0, 'msg' => '证书已签发成功！']);
             } elseif ($retcode == 1) {
@@ -618,7 +612,7 @@ class Cert extends BaseController
             }
             return json(['code' => 0, 'msg' => '证书处理完成']);
         } catch (Exception $e) {
-            return json(['code' => -1, 'msg' => $e->getMessage(), 'trace' => $e->getTrace()]);
+            return json(['code' => -1, 'msg' => $e->getMessage()]);
         }
     }
 
@@ -831,7 +825,7 @@ class Cert extends BaseController
             $service->process(true);
             return json(['code' => 0, 'msg' => 'SSL证书部署任务执行成功！']);
         } catch (Exception $e) {
-            return json(['code' => -1, 'msg' => $e->getMessage(), 'trace' => $e->getTrace()]);
+            return json(['code' => -1, 'msg' => $e->getMessage()]);
         }
     }
 

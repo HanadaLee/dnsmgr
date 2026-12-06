@@ -23,7 +23,14 @@ class CertTaskService
     {
         echo '开始执行SSL证书签发任务...'.PHP_EOL;
         $days = config_get('cert_renewdays', 7);
-        $list = Db::name('cert_order')->field('id,aid,status,issend')->whereRaw('status NOT IN (3,4) AND (retrytime IS NULL OR retrytime<:now) OR status=3 AND isauto=1 AND expiretime<:expiretime', ['now' => date('Y-m-d H:i:s'), 'expiretime' => date('Y-m-d H:i:s', time() + $days * 86400)])->select();
+        $ari = (bool)config_get('cert_use_ari', 0);
+        $now = time();
+        $budget = 4;
+        $list = Db::name('cert_order')->alias('A')->leftJoin('cert_account B', 'A.aid = B.id')
+            ->field('A.id,A.aid,A.status,A.issend,A.expiretime,B.type' . ($ari ? ',A.fullchain' : ''))
+            ->whereRaw('((A.status NOT IN (3,4) AND (A.retrytime IS NULL OR A.retrytime<:now)) OR (A.status=3 AND A.isauto=1 AND (A.expiretime<:expiry' . ($ari ? ' OR A.aid<>0' : '') . ')))',
+                ['now' => date('Y-m-d H:i:s', $now), 'expiry' => date('Y-m-d H:i:s', $now + $days * 86400)])
+            ->orderRaw('CASE WHEN A.status=3 THEN 1 ELSE 0 END, A.expiretime, A.id')->select();
         //print_r($list);exit;
         $failcount = 0;
         foreach ($list as $row) {
@@ -32,11 +39,13 @@ class CertTaskService
                 continue;
             }
             try {
-                $service = new CertOrderService($row['id']);
+                $replacement = null;
                 if ($row['status'] == 3) {
-                    $service->reset();
+                    [$due, $replacement] = CertificateRenewalSchedule::decide($row, $ari, $days, $now, $budget);
+                    if (!$due) continue;
                 }
-                $retcode = $service->process();
+                $service = new CertOrderService($row['id']);
+                $retcode = $service->process(false, false, $row['status'] == 3 ? $row['expiretime'] : null, $replacement);
                 if ($retcode == 3) {
                     echo 'ID:'.$row['id'].' 证书已签发成功！'.PHP_EOL;
                     if($row['issend'] == 0) MsgNotice::cert_order_send($row['id'], true);
@@ -47,7 +56,7 @@ class CertTaskService
             } catch (Exception $e) {
                 echo 'ID:'.$row['id'].' '.$e->getMessage().PHP_EOL;
                 if ($e->getCode() == 102) {
-                    break;
+                    continue;
                 } elseif ($e->getCode() == 103) {
                     if($row['issend'] == 0) MsgNotice::cert_order_send($row['id'], false);
                 } else {

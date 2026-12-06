@@ -163,6 +163,13 @@ class huawei implements DnsInterface
         return is_array($data);
     }
 
+    // 仅修改记录集的值，保留原有 TTL、线路及描述。
+    public function replaceChallengeTxtValues($id, array $values)
+    {
+        if (!$this->checkRecordId($id)) return false;
+        return is_array($this->send_request('PUT', '/v2.1/zones/'.$this->domainid.'/recordsets/'.$id, null, ['records' => $values]));
+    }
+
     //修改解析记录备注
     public function updateDomainRecordRemark($RecordId, $Remark)
     {

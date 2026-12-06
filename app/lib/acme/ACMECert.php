@@ -112,15 +112,17 @@ class ACMECert extends ACMEv2
 
 	public function keyChange($new_account_key_pem)
 	{ // account key roll-over
-		$this->loadAccountKey($new_account_key_pem);
 		$account = $this->getAccountID();
-		$this->resources = $this->resources;
+		if (!$this->resources) $this->readDirectory();
+		$new = new self($this->directory, $this->proxy, $this->proxy_config);
+		$new->resources = $this->resources;
+		$new->loadAccountKey($new_account_key_pem);
 
 		$this->log('Account Key Roll-Over');
 
 		$ret = $this->request(
 			'keyChange',
-			$this->jws_encapsulate('keyChange', array(
+			$new->jws_encapsulate('keyChange', array(
 				'account' => $account,
 				'oldKey' => $this->jwk_header['jwk']
 			), true)
@@ -128,16 +130,17 @@ class ACMECert extends ACMEv2
 		$this->log('Account Key Roll-Over successful');
 
 		$this->loadAccountKey($new_account_key_pem);
+		$this->setAccount($account);
 		return $ret['body'];
 	}
 
 	public function revoke($pem)
 	{
 		if (false === ($res = openssl_x509_read($pem))) {
-			throw new Exception('Could not load certificate: ' . $pem . ' (' . $this->get_openssl_error() . ')');
+			throw new Exception('Certificate input could not be processed');
 		}
 		if (false === (openssl_x509_export($res, $certificate))) {
-			throw new Exception('Could not export certificate: ' . $pem . ' (' . $this->get_openssl_error() . ')');
+			throw new Exception('Certificate input could not be processed');
 		}
 
 		$this->log('Revoking certificate');
@@ -194,8 +197,7 @@ class ACMECert extends ACMEv2
 				}
 
 				if(!isset($domain_config[$domain])) {
-					$this->log('Domain ' . $domain . ' not found in domain_config');
-					continue;
+					throw new Exception('Unexpected authorization identifier: ' . $domain);
 				}
 
 				$config = $domain_config[$domain];
@@ -227,8 +229,12 @@ class ACMECert extends ACMEv2
 
 	public function authOrder($order)
 	{
-		if ($order['status'] != 'pending' && $order['status'] != 'ready' && empty($order['challenges'])) {
-			throw new Exception('No challenges available');
+		if (($order['status'] ?? null) === 'ready') return;
+		if (($order['status'] ?? null) !== 'pending') throw new Exception('Order cannot be authorized in its current state');
+		if (empty($order['challenges'])) {
+			$current = $this->request($order['location'])['body'];
+			if (in_array($current['status'] ?? null, ['ready', 'processing', 'valid'], true)) return;
+			throw new Exception('Pending order has no actionable challenges');
 		}
 
 		// === Challenge ===
@@ -243,10 +249,16 @@ class ACMECert extends ACMEv2
 				if (!$this->poll('pending', $opts['auth_url'], $body)) {
 					$this->log('Validation failed: ' . $opts['domain']);
 	
-					$error = $body['challenges'][0]['error'];
+					$error = $body['error'] ?? [];
+					foreach ($body['challenges'] ?? [] as $challenge) {
+						if (($challenge['url'] ?? null) === $opts['challenge_url']) {
+							$error = $challenge['error'] ?? $error;
+							break;
+						}
+					}
 					throw $this->create_ACME_Exception(
-						$error['type'],
-						'Challenge validation failed: ' . $error['detail']
+						$error['type'] ?? 'urn:ietf:params:acme:error:unauthorized',
+						'Challenge validation failed: ' . ($error['detail'] ?? ($body['status'] ?? 'unknown'))
 					);
 				} else {
 					$this->log('Validation successful: ' . $opts['domain']);
@@ -343,7 +355,7 @@ class ACMECert extends ACMEv2
 	public function generateCSR($domain_key_pem, $domains)
 	{
 		if (false === ($domain_key = openssl_pkey_get_private($domain_key_pem))) {
-			throw new Exception('Could not load domain key: ' . $domain_key_pem . ' (' . $this->get_openssl_error() . ')');
+			throw new Exception('Could not load domain key');
 		}
 
 		$fn = $this->tmp_ssl_cnf($domains);
@@ -407,7 +419,7 @@ class ACMECert extends ACMEv2
 	public function parseCertificate($cert_pem)
 	{
 		if (false === ($ret = openssl_x509_read($cert_pem))) {
-			throw new Exception('Could not load certificate: ' . $cert_pem . ' (' . $this->get_openssl_error() . ')');
+			throw new Exception('Certificate input could not be processed');
 		}
 		if (!is_array($ret = openssl_x509_parse($ret, true))) {
 			throw new Exception('Could not parse certificate (' . $this->get_openssl_error() . ')');
@@ -477,14 +489,16 @@ class ACMECert extends ACMEv2
 
 		$ret = $this->http_request($this->resources['renewalInfo'] . '/' . $id);
 
-		if (!is_array($ret['body']['suggestedWindow'])) throw new Exception('ARI suggestedWindow not present');
+		if (!is_array($ret['body']['suggestedWindow'] ?? null)) throw new Exception('ARI suggestedWindow not present');
 
 		$sw = &$ret['body']['suggestedWindow'];
 
 		if (!isset($sw['start'])) throw new Exception('ARI suggestedWindow start not present');
 		if (!isset($sw['end'])) throw new Exception('ARI suggestedWindow end not present');
 
-		$sw = array_map(array($this, 'parseDate'), $sw);
+		$sw = ['start' => $this->parseDate($sw['start']), 'end' => $this->parseDate($sw['end'])];
+		if ($sw['end'] <= $sw['start']) throw new Exception('Invalid ARI renewal window');
+		$ret['body']['retryAfter'] = $ret['headers']['retry-after'] ?? null;
 
 		$ari_cert_id = $id;
 		return $ret['body'];
@@ -500,13 +514,18 @@ class ACMECert extends ACMEv2
 		if (!isset($ret['extensions']['authorityKeyIdentifier'])) {
 			throw new Exception('authorityKeyIdentifier missing');
 		}
-		$aki = hex2bin(str_replace(':', '', substr(trim($ret['extensions']['authorityKeyIdentifier']), 6)));
+		if (!preg_match('/^(?:keyid:\s*)?((?:[A-F\d]{2}:)*[A-F\d]{2})(?:\s|$)/i', trim($ret['extensions']['authorityKeyIdentifier']), $m)) throw new Exception('Invalid authorityKeyIdentifier');
+		$aki = hex2bin(str_replace(':', '', $m[1]));
 		if (!$aki) throw new Exception('Failed to parse authorityKeyIdentifier');
 
 		if (!isset($ret['serialNumberHex'])) {
 			throw new Exception('serialNumberHex missing');
 		}
-		$ser = hex2bin(trim($ret['serialNumberHex']));
+		$hex = ltrim(trim($ret['serialNumberHex']), '0');
+		if ($hex === '' || !ctype_xdigit($hex)) throw new Exception('Invalid certificate serial');
+		if (strlen($hex) % 2) $hex = '0' . $hex;
+		if (hexdec($hex[0]) >= 8) $hex = '00' . $hex; // positive DER INTEGER content, RFC 9773
+		$ser = hex2bin($hex);
 		if (!$ser) throw new Exception('Failed to parse serialNumberHex');
 
 		return $this->base64url($aki) . '.' . $this->base64url($ser);
@@ -514,7 +533,10 @@ class ACMECert extends ACMEv2
 
 	private function parseDate($str)
 	{
-		$ret = strtotime(preg_replace('/(\.\d\d)\d+/', '$1', $str));
+		if (!is_string($str) || !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/iD', $str)) throw new Exception('Invalid ARI timestamp');
+		$parsed = date_parse($str);
+		if ($parsed['warning_count'] || $parsed['error_count']) throw new Exception('Invalid ARI timestamp');
+		$ret = strtotime($str);
 		if ($ret === false) throw new Exception('Failed to parse date: ' . $str);
 		return $ret;
 	}

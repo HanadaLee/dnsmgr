@@ -71,7 +71,7 @@ class google implements CertInterface, ResumableOrderKey
         }
         if (empty($domain_config)) throw new Exception('域名列表不能为空');
 
-        $order = $this->ac->createOrder($domain_config);
+        $order = $this->createAcmeOrder($domain_config, $order);
 
         $dnsList = [];
         if (!empty($order['challenges'])) {
@@ -127,10 +127,10 @@ class google implements CertInterface, ResumableOrderKey
     private function getEAB()
     {
         $api = "https://gts.rat.dev/eab";
-        $response = http_request($api, null, null, null, null, $this->config['proxy'] == 1, 'GET', 10);
+        $response = http_request($api, null, null, null, null, $this->config['proxy'] == 1, 'GET', 10, true);
         $result = json_decode($response['body'], true);
         if (!isset($result['msg'])) {
-            throw new Exception('解析返回数据失败：' . $response['body']);
+            throw new Exception('无法解析 EAB 服务响应');
         } elseif ($result['msg'] != 'success') {
             throw new Exception('获取EAB失败：' . $result['msg']);
         } elseif (empty($result['data']['key_id']) || empty($result['data']['mac_key'])) {

@@ -35,11 +35,11 @@ class ACMEv2
 	{
 		if (PHP_MAJOR_VERSION < 8 && $this->account_key) openssl_pkey_free($this->account_key);
 		if (false === ($this->account_key = openssl_pkey_get_private($account_key_pem))) {
-			throw new Exception('Could not load account key: ' . $account_key_pem . ' (' . $this->get_openssl_error() . ')');
+			throw new Exception('Could not load account key');
 		}
 
 		if (false === ($details = openssl_pkey_get_details($this->account_key))) {
-			throw new Exception('Could not get account key details: ' . $account_key_pem . ' (' . $this->get_openssl_error() . ')');
+			throw new Exception('Could not get account key details');
 		}
 
 		$this->bits = $details['bits'];
@@ -197,7 +197,8 @@ class ACMEv2
 			throw $e; // rethrow all other exceptions
 		}
 
-		if (!$this->kid_header['kid'] && $type === 'newAccount') {
+		if ($type === 'newAccount') {
+			if (empty($ret['headers']['location'])) throw new Exception('Account response has no Location');
 			// 反向替换反向代理配置，防止破坏签名
 			$this->kid_header['kid'] = $this->unproxiedURL($ret['headers']['location']);
 			$this->log('AccountID: ' . $this->kid_header['kid']);
@@ -307,8 +308,12 @@ class ACMEv2
 			CURLOPT_URL => $url,
 			CURLOPT_FOLLOWLOCATION => true,
 			CURLOPT_RETURNTRANSFER => true,
-			CURLOPT_SSL_VERIFYPEER => false,
-			CURLOPT_SSL_VERIFYHOST => false,
+			CURLOPT_SSL_VERIFYPEER => true,
+			CURLOPT_SSL_VERIFYHOST => 2,
+			CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+			CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+			CURLOPT_CONNECTTIMEOUT => 10,
+			CURLOPT_TIMEOUT => 30,
 			CURLOPT_NOBODY => $data === false,
 			CURLOPT_USERAGENT => $user_agent,
 			CURLOPT_CUSTOMREQUEST => $method,
