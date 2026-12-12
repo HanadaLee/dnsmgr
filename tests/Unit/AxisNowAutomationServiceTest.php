@@ -138,11 +138,59 @@ final class AxisNowAutomationServiceTest extends TestCase
         AxisNowAutomationService::encodePool(['weight' => NAN]);
     }
 
-    public function testFailoverPoolSwitchPreservesAutoPauseSettingForPausedRule(): void
+    public function testLegacySwitchesNeverResumeOrChangeTheLivePool(): void
+    {
+        foreach ([['active_pool' => 'failover'], ['active_pool' => 'pending_failover'],
+                  ['active_pool' => 'pending_primary', 'failover_state' => 'restoring'], ['failover_state' => 'switched']] as $row) {
+            self::assertTrue(AxisNowAutomationService::isRetiredSwitch($row));
+            (new ReflectionMethod(AxisNowAutomationService::class, 'process'))->invoke(new AxisNowAutomationService(), $row);
+        }
+        self::assertFalse(AxisNowAutomationService::isRetiredSwitch(['active_pool' => 'pending_tide', 'failover_state' => 'armed']));
+    }
+
+    public function testScoredDomainQueryScopesResultsForEveryStrategy(): void
+    {
+        $service = new class extends AxisNowService {
+            public array $request = [];
+            public function __construct() {}
+            protected function listAllPost(string $path, array $data = []): array
+            {
+                $this->request = [$path, $data];
+                return [['dns_domain_uuid' => 'one'], ['dns_domain_uuid' => 'other']];
+            }
+        };
+        self::assertSame([['dns_domain_uuid' => 'one']], $service->listDomainRulesWithScores('one'));
+        [$path, $query] = $service->request;
+        self::assertSame('/dns_routing_rules/filter', $path);
+        self::assertTrue($query['with_score']);
+        self::assertSame('all', $query['scope']);
+        self::assertSame(['field' => 'dns_domain_uuid', 'operator' => 'in', 'value' => ['one']], $query['filter']['or'][0]['and'][0]);
+    }
+
+    public function testScoresAreIndependentOfElectionStrategy(): void
+    {
+        $controller = (new \ReflectionClass(\app\controller\Axisnow::class))->newInstanceWithoutConstructor();
+        $present = new ReflectionMethod($controller, 'rulePresentation');
+        foreach (['random', 'priority_order', 'quality_optimized'] as $strategy) {
+            $row = ['action' => ['conf' => [
+                'response_strategy' => ['election_strategy' => $strategy],
+                'address_pool' => ['mode' => 'customize', 'groups' => [['type' => 'ip', 'ips' => ['192.0.2.1', '192.0.2.2']]]],
+            ]], 'election_info' => ['list' => [
+                ['address' => '192.0.2.1', 'stability_info' => ['score' => 87.25]],
+                ['address' => '192.0.2.2', 'stability_info' => ['score' => 0]],
+            ]]];
+            $view = $present->invoke($controller, $row, [], [], [['content' => '192.0.2.1'], ['content' => '192.0.2.2'], ['content' => '192.0.2.3']], [], [['target' => '192.0.2.1', 'status' => 'available', 'avg_connect_latency' => 0]]);
+            foreach (['resolved_addresses', 'pool_addresses'] as $key) {
+                self::assertSame(['192.0.2.1' => 87.25, '192.0.2.2' => 0.0], array_column($view[$key], 'score', 'address'));
+            }
+        }
+    }
+
+    public function testTidePoolSwitchPreservesAutoPauseSettingForPausedRule(): void
     {
         $ruleUuid = 'ad6b9339-58c2-40c5-a8e5-65af8708175c';
         $primaryPool = ['mode' => 'customize', 'groups' => [['type' => 'ip', 'ips' => ['192.0.2.10']]]];
-        $backupPool = ['mode' => 'customize', 'groups' => [['type' => 'ip', 'ips' => ['192.0.2.20']]]];
+        $tidePool = ['mode' => 'customize', 'groups' => [['type' => 'ip', 'ips' => ['192.0.2.20']]]];
         $service = new class($ruleUuid, $primaryPool) extends AxisNowService {
             public array $updatedPayload = [];
 
@@ -173,11 +221,11 @@ final class AxisNowAutomationServiceTest extends TestCase
             new AxisNowAutomationService(),
             $service,
             ['uuid' => $ruleUuid],
-            $backupPool
+            $tidePool
         );
 
         self::assertSame('paused', $service->updatedPayload['status']);
         self::assertTrue($service->updatedPayload['auto_pause_on_empty']);
-        self::assertSame($backupPool, $service->updatedPayload['action']['conf']['address_pool']);
+        self::assertSame($tidePool, $service->updatedPayload['action']['conf']['address_pool']);
     }
 }

@@ -1,5 +1,5 @@
 {extend name="common/layout" /}
-{block name="title"}AxisNow DNS路由{/block}
+{block name="title"}AxisNow 路由调度{/block}
 {block name="main"}
 <link href="/static/css/axisnow.css?v=4" rel="stylesheet">
 <div class="row axisnow-page">
@@ -118,7 +118,6 @@ $(function(){
       {field:'domain', title:'域名', sortable:true, formatter:function(v,row){return '<a class="axisnow-domain" href="/axisnow/domain/'+row.account_id+'/'+encodeURIComponent(row.uuid)+'">'+escapeHtml(v)+'</a><div class="axisnow-summary">'+Number(row.eips_count||0)+' EIP · '+Number(row.dns_rules_count||0)+' 路由规则</div>'; }},
       {field:'account_name', title:'平台账户', sortable:true, formatter:function(v){return escapeHtml(v||'-');}},
       {field:'provider_source', title:'托管类型', formatter:function(v){return v==='platform'?'<span class="axisnow-badge">AxisNow 托管</span>':'<span class="axisnow-badge">自托管</span>'; }},
-      {field:'record_type', title:'记录类型'},
       {field:'provider_type', title:'DNS 提供商', formatter:function(v){return escapeHtml(v||'-');}},
       {field:'updated_at', title:'上次编辑时间', sortable:true, formatter:timeFormatter},
       {field:'action', title:'操作', formatter:function(v,row){return '<a class="btn btn-primary btn-xs" href="/axisnow/domain/'+row.account_id+'/'+encodeURIComponent(row.uuid)+'">路由规则</a> <button class="btn btn-info btn-xs" onclick="openEditDomain(\''+row.account_id+'\',\''+row.uuid+'\')">编辑</button> <button class="btn btn-danger btn-xs" onclick="deleteDomain(\''+row.account_id+'\',\''+row.uuid+'\',\''+escapeJs(row.domain)+'\')">删除</button>';}}

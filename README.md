@@ -17,7 +17,7 @@
 本仓库的 `ext` 分支是配套 [dnsmgr-helper](https://github.com/HanadaLee/dnsmgr-helper) 与 [dnsmgr-frontend](https://github.com/HanadaLee/dnsmgr-frontend) 使用的增强版本。相较原版，当前主要增加：
 
 - AxisNow DNS 路由域名、路由规则、EIP（含共享订阅）和标签管理；
-- AxisNow 潮汐调度、故障备份调度、实时探测状态与地址池恢复；
+- AxisNow 潮汐调度、空池自动暂停与实时探测状态；
 - AxisNow 线路、国家或地区及省级元数据的兼容处理。
 
 ## 功能特性
@@ -27,7 +27,7 @@
 - 容灾切换功能，支持ping、tcp、http(s)检测协议并自动暂停/修改域名解析，并支持发送通知；
 - 定时切换功能，设置在指定时间/周期，自动修改/开启/暂停/删除域名解析；
 - CF优选IP功能，支持获取最新的Cloudflare优选IP，并自动更新到解析记录；
-- AxisNow调度管理，支持按多个 AxisNow 账号管理 DNS 路由域名、路由规则、EIP 与 EIP 标签；
+- AxisNow 路由调度与资源管理，支持多账户和按标签筛选 EIP；
 - SSL证书申请与自动部署功能，支持从Let's Encrypt等渠道申请SSL证书，并自动部署到各种面板、云服务商、服务器等；
 - 支持邮件、微信公众号、Telegram、钉钉、飞书、企业微信等多种通知渠道；
 - 提供MCP接口，可通过 AI Agent管理域名解析、容灾切换、SSL证书等功能。

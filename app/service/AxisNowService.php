@@ -91,6 +91,23 @@ class AxisNowService
         return $this->listAll('/dns_routing_rules');
     }
 
+    public function listDomainRulesWithScores(string $domainUuid): array
+    {
+        try {
+            $rows = $this->listAllPost('/dns_routing_rules/filter', [
+                'scope' => 'all',
+                'with_score' => true,
+                'filter' => ['or' => [['and' => [[
+                    'field' => 'dns_domain_uuid', 'operator' => 'in', 'value' => [$domainUuid],
+                ]]]]],
+            ]);
+        } catch (Exception $e) {
+            // Keep the list available for tenants without the scored filter endpoint.
+            $rows = $this->listRules();
+        }
+        return array_values(array_filter($rows, static fn($row) => ($row['dns_domain_uuid'] ?? '') === $domainUuid));
+    }
+
     public function listDnsRecordsByRuleUuids(array $ruleUuids): array
     {
         $ruleUuids = array_values(array_unique(array_filter(array_map(
@@ -344,7 +361,7 @@ class AxisNowService
         return $rows;
     }
 
-    private function listAllPost(string $path, array $data = []): array
+    protected function listAllPost(string $path, array $data = []): array
     {
         $rows = [];
         for ($page = 1; $page <= 200; $page++) {

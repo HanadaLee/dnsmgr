@@ -5,12 +5,7 @@ namespace app\service;
 use Exception;
 use think\facade\Db;
 
-/**
- * AxisNow 路由规则自动调度。
- *
- * 潮汐调度复用系统 cron；故障切换只在所有候选地址均有明确的
- * unavailable 探测结果时触发。切换到故障池后必须由用户手动恢复。
- */
+/** AxisNow 潮汐调度。不自动改写历史切换规则的线上地址池。 */
 class AxisNowAutomationService
 {
     private const TABLE = 'axisnow_rule_automation';
@@ -20,11 +15,10 @@ class AxisNowAutomationService
     public function execute(): bool
     {
         $rows = Db::name(self::TABLE)
-            ->where('failover_state', '<>', 'switched')
+            ->where('failover_state', 'armed')
+            ->whereIn('active_pool', ['primary', 'tide', 'pending_primary', 'pending_tide'])
             ->where(function ($query) {
-                $query->where('tide_enabled', 1)
-                    ->whereOr('failover_enabled', 1)
-                    ->whereOr('active_pool', '<>', 'primary');
+                $query->where('tide_enabled', 1)->whereOr('active_pool', '<>', 'primary');
             })
             ->order('id', 'asc')
             ->select();
@@ -44,47 +38,11 @@ class AxisNowAutomationService
         return $handled;
     }
 
-    public function restore(int $accountId, string $ruleUuid): void
+    /** Do not replay old or unfinished backup switches, including interrupted restores. */
+    public static function isRetiredSwitch(array $row): bool
     {
-        $row = Db::name(self::TABLE)
-            ->where('account_id', $accountId)
-            ->where('rule_uuid', $ruleUuid)
-            ->find();
-        if (!$row) throw new Exception('该规则没有自动调度配置');
-        if (!$this->claim((int)$row['id'])) throw new Exception('该规则正在执行自动调度，请稍后重试');
-        try {
-            $account = $this->account($accountId);
-            $service = $this->service($account);
-            $rule = $service->getRule($ruleUuid);
-            if (($rule['dns_domain_uuid'] ?? '') !== ($row['domain_uuid'] ?? '')) {
-                throw new Exception('AxisNow 路由规则与调度域名不匹配');
-            }
-            $pool = $this->decodePool($row['primary_pool'] ?? null, '主地址池');
-            Db::name(self::TABLE)->where('id', $row['id'])->update([
-                'active_pool' => 'pending_primary',
-                'failover_state' => 'restoring',
-                'last_error' => null,
-                'updated_at' => date('Y-m-d H:i:s'),
-            ]);
-            $this->applyPool($service, $rule, $pool);
-            $now = time();
-            Db::name(self::TABLE)->where('id', $row['id'])->update([
-                'active_pool' => 'primary',
-                'failover_state' => 'armed',
-                'fail_count' => 0,
-                'next_check_at' => $now,
-                'last_switch_at' => $now,
-                'last_error' => null,
-                'updated_at' => date('Y-m-d H:i:s', $now),
-            ]);
-            $this->addLog($row, 'manual_restore', 'success', '已恢复主地址池并重新布防故障切换');
-            $this->addSystemLog($account, $rule, '恢复AxisNow主地址池', '手动恢复并重新布防');
-        } catch (\Throwable $e) {
-            $this->recordError((int)$row['id'], $e->getMessage());
-            throw $e;
-        } finally {
-            Db::name(self::TABLE)->where('id', $row['id'])->update(['lock_until' => 0]);
-        }
+        return in_array($row['active_pool'] ?? '', ['failover', 'pending_failover'], true)
+            || in_array($row['failover_state'] ?? '', ['switching', 'switched', 'restoring'], true);
     }
 
     public static function syncActivePool(int $accountId, string $ruleUuid, array $pool): void
@@ -93,10 +51,9 @@ class AxisNowAutomationService
             ->where('account_id', $accountId)
             ->where('rule_uuid', $ruleUuid)
             ->find();
-        if (!$row) return;
+        if (!$row || self::isRetiredSwitch($row)) return;
         $field = match ((string)($row['active_pool'] ?? 'primary')) {
             'tide', 'pending_tide' => 'tide_pool',
-            'failover', 'pending_failover' => 'failover_pool',
             default => 'primary_pool',
         };
         Db::name(self::TABLE)->where('id', $row['id'])->update([
@@ -221,6 +178,8 @@ class AxisNowAutomationService
 
     private function process(array $row): void
     {
+        // Recheck after claiming: a legacy pending switch must never be replayed.
+        if (self::isRetiredSwitch($row)) return;
         $account = $this->account((int)$row['account_id']);
         $service = $this->service($account);
         $rule = $service->getRule((string)$row['rule_uuid']);
@@ -231,7 +190,6 @@ class AxisNowAutomationService
         if (!is_array($currentPool)) throw new Exception('AxisNow 路由规则缺少地址池');
         $primaryPool = $this->decodePool($row['primary_pool'] ?? null, '主地址池');
         $tidePool = !empty($row['tide_pool']) ? $this->decodePool($row['tide_pool'], '潮汐地址池') : null;
-        $failoverPool = !empty($row['failover_pool']) ? $this->decodePool($row['failover_pool'], '故障备份地址池') : null;
         $activePool = (string)($row['active_pool'] ?? 'primary');
 
         if (str_starts_with($activePool, 'pending_')) {
@@ -239,7 +197,6 @@ class AxisNowAutomationService
             $targetPool = match ($target) {
                 'primary' => $primaryPool,
                 'tide' => $tidePool,
-                'failover' => $failoverPool,
                 default => null,
             };
             if (!$targetPool) throw new Exception('待确认的自动调度地址池不存在');
@@ -247,7 +204,6 @@ class AxisNowAutomationService
             return;
         }
 
-        if (($row['failover_state'] ?? 'armed') === 'switched' || $activePool === 'failover') return;
 
         if ($activePool === 'primary' && $this->poolHash($currentPool) !== $this->poolHash($primaryPool)) {
             $primaryPool = $currentPool;
@@ -263,52 +219,6 @@ class AxisNowAutomationService
                 'updated_at' => date('Y-m-d H:i:s'),
             ]);
             $this->addLog($row, 'sync_tide', 'success', '检测到外部修改，已同步新的潮汐地址池快照');
-        }
-
-        if (!empty($row['failover_enabled']) && $failoverPool && (int)$row['next_check_at'] <= time()) {
-            $canProbe = strtoupper((string)($rule['type'] ?? '')) === 'A'
-                && !empty(array_filter((array)($rule['action']['conf']['edge_probe_template_uuid'] ?? [])));
-            $probeStatuses = null;
-            if ($canProbe) {
-                try {
-                    $probeRows = $service->listProbeTaskStatusesByRuleUuids([(string)$row['rule_uuid']]);
-                    $probeStatuses = self::probeStatusesForRule($probeRows, (string)$row['rule_uuid']);
-                } catch (\Throwable $e) {
-                    // An unavailable status endpoint must never be interpreted
-                    // as a failed probe and must not trigger failover.
-                }
-            }
-            $state = $canProbe ? self::healthState($rule, $probeStatuses) : 'no_data';
-            $now = time();
-            $updates = [
-                'last_check_at' => $now,
-                'last_health_state' => $state,
-                'next_check_at' => $now + max(60, (int)$row['check_interval']),
-                'updated_at' => date('Y-m-d H:i:s', $now),
-            ];
-            if ($state === 'all_failed') {
-                $failCount = (int)$row['fail_count'] + 1;
-                $updates['fail_count'] = $failCount;
-                if ($failCount >= max(1, (int)$row['failure_threshold'])) {
-                    $updates['active_pool'] = 'pending_failover';
-                    $updates['failover_state'] = 'switching';
-                    $updates['last_error'] = null;
-                    Db::name(self::TABLE)->where('id', $row['id'])->update($updates);
-                    $this->applyPool($service, $rule, $failoverPool);
-                    $updates['active_pool'] = 'failover';
-                    $updates['failover_state'] = 'switched';
-                    $updates['fail_count'] = 0;
-                    $updates['last_switch_at'] = $now;
-                    $updates['last_error'] = null;
-                    Db::name(self::TABLE)->where('id', $row['id'])->update($updates);
-                    $this->addLog($row, 'failover', 'success', '所有候选地址连续探测失败，已切换故障备份地址池');
-                    $this->addSystemLog($account, $rule, 'AxisNow故障切换', '所有候选地址探测失败，已一次性切换到备份地址池');
-                    return;
-                }
-            } else {
-                $updates['fail_count'] = 0;
-            }
-            Db::name(self::TABLE)->where('id', $row['id'])->update($updates);
         }
 
         if (empty($row['tide_enabled']) || !$tidePool) {
@@ -362,7 +272,7 @@ class AxisNowAutomationService
         string $target
     ): void
     {
-        if (!in_array($target, ['primary', 'tide', 'failover'], true)) {
+        if (!in_array($target, ['primary', 'tide'], true)) {
             throw new Exception('待确认的自动调度状态无效');
         }
         if ($this->poolHash($currentPool) !== $this->poolHash($targetPool)) {
@@ -375,17 +285,8 @@ class AxisNowAutomationService
             'last_error' => null,
             'updated_at' => date('Y-m-d H:i:s', $now),
         ];
-        if ($target === 'failover') {
-            $updates['failover_state'] = 'switched';
-            $updates['fail_count'] = 0;
-        } elseif (($row['failover_state'] ?? '') === 'restoring') {
-            $updates['failover_state'] = 'armed';
-            $updates['fail_count'] = 0;
-            $updates['next_check_at'] = $now;
-        }
         Db::name(self::TABLE)->where('id', $row['id'])->update($updates);
         $message = match ($target) {
-            'failover' => '已确认切换到故障备份地址池，等待手动恢复',
             'tide' => '已确认切换到潮汐地址池',
             default => '已确认恢复主地址池',
         };
@@ -400,9 +301,6 @@ class AxisNowAutomationService
         $ruleUuid = (string)($rule['uuid'] ?? '');
         if ($ruleUuid === '') throw new Exception('AxisNow 路由规则 UUID 缺失');
         $rule = $service->getRule($ruleUuid);
-        // Keep auto_pause_on_empty while switching pools. Failover processing
-        // intentionally does not depend on the rule status, so an empty
-        // primary pool can still reach the configured backup pool.
         $payload = AxisNowService::ruleMutationPayload($rule);
         if (!isset($payload['action']['conf']) || !is_array($payload['action']['conf'])) {
             throw new Exception('AxisNow 路由规则配置无效');

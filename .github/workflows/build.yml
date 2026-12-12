@@ -87,6 +87,6 @@ jobs:
 
       - name: Verify pending orders from the previous release on a fresh runtime
         env:
-          PREVIOUS: ghcr.io/hanadalee/dnsmgr:2.22.0.24
+          PREVIOUS: ghcr.io/hanadalee/dnsmgr:2.22.0.25
           CANDIDATE: ${{ env.GHCR_IMAGE }}:${{ inputs.version }}-${{ matrix.suffix }}
         run: sh .github/docker/tests/certificate-upgrade.sh "$PREVIOUS" "$CANDIDATE"

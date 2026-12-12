@@ -63,6 +63,13 @@ class Axisnow extends BaseController
             $service = $context['service'];
             $tagNames = $this->indexNames($service->listTags());
             $rows = $this->availableEips($context);
+            $tag = trim((string)input('post.tag_uuid', '', 'trim'));
+            if ($tag !== '') {
+                $tag = $this->uuid($tag);
+                $rows = array_values(array_filter($rows, static fn($row) =>
+                    in_array($tag, array_map('strtolower', (array)($row['tag_uuids'] ?? [])), true)
+                ));
+            }
             $referenceCounts = $this->routingReferenceCounts($rows, $service->listRules());
             foreach ($rows as &$row) {
                 $row['owner_type'] = !empty($row['edge_uuid']) ? 'edge' : (!empty($row['cluster_uuid']) ? 'cluster' : '');
@@ -118,7 +125,7 @@ class Axisnow extends BaseController
             } catch (Exception $e) {
                 // EIP 元数据加载失败时仍展示地址和评分。
             }
-            $rows = array_values(array_filter($context['service']->listRules(), static fn($row) => ($row['dns_domain_uuid'] ?? '') === $domainUuid));
+            $rows = $context['service']->listDomainRulesWithScores($domainUuid);
             $automationByRule = [];
             foreach (Db::name('axisnow_rule_automation')
                 ->where('account_id', $context['account']['id'])
@@ -172,15 +179,10 @@ class Axisnow extends BaseController
                 $row['geo_isp_name'] = $lineNames[(string)($row['geo_isp'] ?? '')] ?? ($row['geo_isp'] ?? 'default');
                 $ruleUuid = strtolower(trim((string)($row['uuid'] ?? '')));
                 $automation = $automationByRule[$ruleUuid] ?? null;
-                $row['automation'] = $automation ? [
+                $row['automation'] = $automation && !AxisNowAutomationService::isRetiredSwitch($automation) ? [
                     'configured' => true,
                     'tide_enabled' => (bool)$automation['tide_enabled'],
-                    'failover_enabled' => (bool)$automation['failover_enabled'],
                     'active_pool' => (string)$automation['active_pool'],
-                    'failover_state' => (string)$automation['failover_state'],
-                    'fail_count' => (int)$automation['fail_count'],
-                    'failure_threshold' => (int)$automation['failure_threshold'],
-                    'last_health_state' => (string)($automation['last_health_state'] ?? ''),
                     'last_switch_at' => (int)$automation['last_switch_at'],
                     'last_error' => (string)($automation['last_error'] ?? ''),
                 ] : ['configured' => false];
@@ -408,6 +410,7 @@ class Axisnow extends BaseController
                 ->where('account_id', $context['account']['id'])
                 ->where('rule_uuid', $ruleUuid)
                 ->find();
+            if ($row && AxisNowAutomationService::isRetiredSwitch($row)) $row = null;
             $currentPool = $rule['action']['conf']['address_pool'] ?? [];
             if (!is_array($currentPool) || empty($currentPool['mode'])) throw new Exception('AxisNow 路由规则缺少地址池');
 
@@ -450,15 +453,7 @@ class Axisnow extends BaseController
                 'tide_start' => (string)($row['tide_start'] ?? '09:00'),
                 'tide_end' => (string)($row['tide_end'] ?? '18:00'),
                 'tide_pool' => $this->decodeStoredPool($row['tide_pool'] ?? null, null),
-                'failover_enabled' => (bool)($row['failover_enabled'] ?? false),
-                'failover_pool' => $this->decodeStoredPool($row['failover_pool'] ?? null, null),
-                'failure_threshold' => (int)($row['failure_threshold'] ?? 3),
-                'check_interval_minutes' => max(1, (int)ceil(((int)($row['check_interval'] ?? 300)) / 60)),
                 'active_pool' => (string)($row['active_pool'] ?? 'primary'),
-                'failover_state' => (string)($row['failover_state'] ?? 'armed'),
-                'fail_count' => (int)($row['fail_count'] ?? 0),
-                'last_check_at' => (int)($row['last_check_at'] ?? 0),
-                'last_health_state' => (string)($row['last_health_state'] ?? ''),
                 'last_switch_at' => (int)($row['last_switch_at'] ?? 0),
                 'last_error' => (string)($row['last_error'] ?? ''),
                 'has_probe_template' => $probeTemplateUuid !== '',
@@ -501,13 +496,13 @@ class Axisnow extends BaseController
                 throw new Exception('该规则正在执行自动调度，请稍后重试');
             }
             $primaryPool = $currentPool;
-            if ($existing && (($existing['active_pool'] ?? 'primary') !== 'primary' || ($existing['failover_state'] ?? 'armed') === 'switched')) {
+            $retired = $existing && AxisNowAutomationService::isRetiredSwitch($existing);
+            if ($existing && !$retired && ($existing['active_pool'] ?? 'primary') !== 'primary') {
                 $primaryPool = $this->decodeStoredPool($existing['primary_pool'] ?? null, $currentPool);
             }
 
             $tideEnabled = input('post.tide_enabled/d', 0) === 1;
-            $failoverEnabled = input('post.failover_enabled/d', 0) === 1;
-            if ($failoverEnabled && $ruleType !== 'A') throw new Exception('备份调度目前仅支持 A 记录路由规则');
+            if (input('post.failover_enabled/d', 0) === 1) throw new Exception('请使用 AxisNow 自动暂停功能');
             $tideStart = trim((string)input('post.tide_start', '09:00', 'trim'));
             $tideEnd = trim((string)input('post.tide_end', '18:00', 'trim'));
             if (!preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/', $tideStart) || !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/', $tideEnd)) {
@@ -515,22 +510,9 @@ class Axisnow extends BaseController
             }
             if ($tideEnabled && $tideStart === $tideEnd) throw new Exception('潮汐调度的开始和结束时间不能相同');
 
-            $tidePool = $this->automationPoolInput('tide_pool', $ruleType, $existing['tide_pool'] ?? null);
-            $failoverPool = $ruleType === 'A'
-                ? $this->automationPoolInput('failover_pool', $ruleType, $existing['failover_pool'] ?? null)
-                : null;
+            $tidePool = $this->automationPoolInput('tide_pool', $ruleType, $retired ? null : ($existing['tide_pool'] ?? null));
             if ($tideEnabled && !$tidePool) throw new Exception('请配置潮汐地址池');
-            if ($failoverEnabled && !$failoverPool) throw new Exception('请配置故障备份地址池');
             if ($tideEnabled && $this->samePool($primaryPool, $tidePool)) throw new Exception('潮汐地址池不能与主地址池相同');
-            if ($failoverEnabled && $this->samePool($primaryPool, $failoverPool)) throw new Exception('故障备份地址池不能与主地址池相同');
-            if ($failoverEnabled) {
-                if (empty(array_filter((array)($rule['action']['conf']['edge_probe_template_uuid'] ?? [])))) {
-                    throw new Exception('开启备份调度前，请先为该路由规则选择地址监控模板');
-                }
-            }
-
-            $threshold = max(1, min(10, input('post.failure_threshold/d', 3)));
-            $intervalMinutes = max(1, min(60, input('post.check_interval_minutes/d', 5)));
             $now = time();
             $data = [
                 'account_id' => (int)$context['account']['id'],
@@ -543,14 +525,14 @@ class Axisnow extends BaseController
                 'tide_start' => $tideStart,
                 'tide_end' => $tideEnd,
                 'tide_pool' => $tidePool ? AxisNowAutomationService::encodePool($tidePool) : null,
-                'failover_enabled' => $failoverEnabled ? 1 : 0,
-                'failover_pool' => $failoverPool ? AxisNowAutomationService::encodePool($failoverPool) : null,
-                'failure_threshold' => $threshold,
-                'check_interval' => $intervalMinutes * 60,
-                'next_check_at' => $now,
+                'failover_enabled' => 0,
                 'last_error' => null,
                 'updated_at' => date('Y-m-d H:i:s', $now),
             ];
+            if ($retired) {
+                // A newly configured tide schedule starts with the actual live pool.
+                $data += ['active_pool' => 'primary', 'failover_state' => 'armed', 'last_switch_at' => 0];
+            }
             if ($existing) {
                 Db::name('axisnow_rule_automation')->where('id', $existing['id'])->update($data);
                 $automationId = (int)$existing['id'];
@@ -560,7 +542,6 @@ class Axisnow extends BaseController
                     'failover_state' => 'armed',
                     'active_pool' => 'primary',
                     'last_check_at' => 0,
-                    'last_health_state' => '',
                     'last_switch_at' => 0,
                     'lock_until' => 0,
                     'created_at' => date('Y-m-d H:i:s', $now),
@@ -578,18 +559,6 @@ class Axisnow extends BaseController
             ]);
             $this->addLog($context['account']['name'], '保存AxisNow自动调度', (string)($rule['geo_isp'] ?? $ruleUuid));
             return ['msg' => '自动调度配置已保存'];
-        });
-    }
-
-    public function automation_restore()
-    {
-        return $this->action(function () {
-            $accountId = input('post.account_id/d');
-            $context = $this->accountContext($accountId);
-            $ruleUuid = $this->uuid(input('post.rule_uuid', '', 'trim'));
-            (new AxisNowAutomationService())->restore($accountId, $ruleUuid);
-            $this->addLog($context['account']['name'], '恢复AxisNow主地址池', $ruleUuid);
-            return ['msg' => '已恢复主地址池并重新布防'];
         });
     }
 

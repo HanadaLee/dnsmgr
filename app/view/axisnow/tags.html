@@ -44,7 +44,7 @@ $(function(){
  $('#listTable').bootstrapTable({url:'/axisnow/tags/data',method:'post',pagination:true,sidePagination:'server',pageSize:getStoredPageSize('axisnow_tags_pagesize'),classes:'table table-striped table-hover table-bordered',
  queryParams:function(p){p.kw=$('#keyword').val();p.account_id=$('#accountFilter').val();return p;},responseHandler:axisnowResponse,
  columns:[
-  {field:'name',title:'名称',sortable:true,formatter:function(v,row){return '<strong>'+escapeHtml(v)+'</strong><div class="axisnow-summary">关联 '+Number(row.bound_count||0)+' 个 EIP</div>'; }},
+  {field:'name',title:'名称',sortable:true,formatter:function(v,row){return '<a href="/axisnow/eips?account_id='+Number(row.account_id)+'&amp;tag_uuid='+encodeURIComponent(row.uuid)+'&amp;tag='+encodeURIComponent(v)+'">'+escapeHtml(v)+'</a>'; }},
   {field:'account_name',title:'平台账户',sortable:true,formatter:function(v){return escapeHtml(v||'-');}},
   {field:'bound_count',title:'已绑定',sortable:true},
   {field:'referenced_count',title:'被规则引用',sortable:true},
